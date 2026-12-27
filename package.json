@@ -1,6 +1,6 @@
 {
   "name": "@aptabase/electron",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "private": false,
   "description": "Electron SDK for Aptabase: Open Source, Privacy-First and Simple Analytics for Mobile, Desktop and Web Apps",
   "sideEffects": false,
@@ -37,7 +37,8 @@
   "license": "MIT",
   "scripts": {
     "build": "tsup",
-    "prepublishOnly": "npm run build"
+    "prepublishOnly": "npm run build",
+    "test": "vitest run src"
   },
   "files": [
     "README.md",
@@ -47,7 +48,8 @@
   ],
   "devDependencies": {
     "tsup": "7.2.0",
-    "typescript": "5.2.2"
+    "typescript": "5.2.2",
+    "vitest": "^3.2.7"
   },
   "peerDependencies": {
     "electron": ">= 3.x"
