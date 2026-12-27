@@ -1,6 +1,15 @@
 import { app, ipcMain, net, protocol } from "electron";
 import { EnvironmentInfo, getEnvironmentInfo } from "./lib/env";
+import {
+  CapturedError,
+  TrackErrorOptions,
+  captureError,
+  truncate,
+} from "./lib/error";
+import { ErrorDispatcher, MAX_ERROR_QUEUE_SIZE } from "./lib/error-dispatcher";
 import { newSessionId } from "./lib/session";
+
+export type { TrackErrorOptions };
 
 export type AptabaseOptions = {
   host?: string;
@@ -8,11 +17,16 @@ export type AptabaseOptions = {
 
 // Session expires after 1 hour of inactivity
 const SESSION_TIMEOUT = 1 * 60 * 60;
+
+// Error reports are sent one at a time, so a stuck request can't hold the others
+const ERROR_REQUEST_TIMEOUT = 10 * 1000;
+
 let _sessionId = newSessionId();
 let _lastTouched = new Date();
 let _appKey = "";
 let _apiUrl = "";
 let _env: EnvironmentInfo | undefined;
+let _errorDispatcher: ErrorDispatcher | undefined;
 
 const _hosts: { [region: string]: string } = {
   US: "https://us.aptabase.com",
@@ -50,6 +64,13 @@ export async function initialize(
   _env = await getEnvironmentInfo(app);
   _appKey = appKey;
 
+  if (baseUrl) {
+    const errorUrl = `${baseUrl}/api/v0/error`;
+    _errorDispatcher = new ErrorDispatcher((report) =>
+      postError(errorUrl, report)
+    );
+  }
+
   // some events might be emitted before the initialization is complete
   // so we drain the buffer here
   drainBuffer();
@@ -59,6 +80,7 @@ const buffer: {
   eventName: string;
   props?: Record<string, string | number | boolean>;
 }[] = [];
+const errorBuffer: CapturedError[] = [];
 
 export function trackEvent(
   eventName: string,
@@ -69,17 +91,9 @@ export function trackEvent(
     return Promise.resolve();
   }
 
-  let now = new Date();
-  const diffInMs = now.getTime() - _lastTouched.getTime();
-  const diffInSec = Math.floor(diffInMs / 1000);
-  if (diffInSec > SESSION_TIMEOUT) {
-    _sessionId = newSessionId();
-  }
-  _lastTouched = now;
-
   const body = {
-    timestamp: now.toISOString(),
-    sessionId: _sessionId,
+    timestamp: new Date().toISOString(),
+    sessionId: evalSessionId(),
     eventName: eventName,
     systemProps: {
       isDebug: _env.isDebug,
@@ -112,6 +126,10 @@ export function trackEvent(
     req.on("error", onReject);
     req.on("abort", onReject);
     req.on("response", (res) => {
+      // A response that fails halfway emits its own error, which is thrown
+      // as an uncaught exception of the app when nothing listens to it
+      res.on("error", onReject);
+
       if (res.statusCode >= 300) {
         console.warn(
           `Aptabase: Failed to send event "${eventName}": ${res.statusCode} ${res.statusMessage}`
@@ -125,7 +143,82 @@ export function trackEvent(
   });
 }
 
+/**
+ * Reports an error to the Errors page of the dashboard. It never rejects, and
+ * resolves once delivery was attempted.
+ */
+export function trackError(
+  error: unknown,
+  options?: TrackErrorOptions
+): Promise<void> {
+  return trackCapturedError(captureError(error, options));
+}
+
+function trackCapturedError(error: CapturedError): Promise<void> {
+  if (!_env) {
+    if (errorBuffer.length < MAX_ERROR_QUEUE_SIZE) errorBuffer.push(error);
+    return Promise.resolve();
+  }
+
+  if (!_errorDispatcher) return Promise.resolve();
+
+  return _errorDispatcher.add({
+    errorType: error.errorType,
+    errorMessage: error.errorMessage,
+    stackTrace: error.stackTrace,
+    timestamp: error.timestamp,
+    sessionId: evalSessionId(),
+    platform: "Electron",
+    osName: truncate(`${_env.osName}`, 30),
+    osVersion: truncate(`${_env.osVersion}`, 100),
+    appVersion: truncate(_env.appVersion, 50),
+    sdkVersion: _env.sdkVersion,
+    severity: error.fatal ? "fatal" : "error",
+    kind: error.fatal ? "crash" : "handled",
+    isDebug: _env.isDebug,
+  });
+}
+
+function postError(url: string, report: object): Promise<number | undefined> {
+  return new Promise((resolve) => {
+    const req = net.request({ method: "POST", url, credentials: "omit" });
+    const timeout = setTimeout(() => req.abort(), ERROR_REQUEST_TIMEOUT);
+
+    const settle = (statusCode?: number) => {
+      clearTimeout(timeout);
+      resolve(statusCode);
+    };
+
+    req.setHeader("Content-Type", "application/json");
+    req.setHeader("App-Key", _appKey);
+
+    req.on("error", () => settle());
+    req.on("abort", () => settle());
+    req.on("response", (res) => {
+      res.on("error", () => undefined);
+      settle(res.statusCode);
+    });
+
+    req.write(JSON.stringify(report));
+    req.end();
+  });
+}
+
+function evalSessionId(): string {
+  const now = new Date();
+  const diffInMs = now.getTime() - _lastTouched.getTime();
+  const diffInSec = Math.floor(diffInMs / 1000);
+  if (diffInSec > SESSION_TIMEOUT) {
+    _sessionId = newSessionId();
+  }
+  _lastTouched = now;
+
+  return _sessionId;
+}
+
 function drainBuffer() {
+  errorBuffer.splice(0).forEach(trackCapturedError);
+
   while (buffer.length > 0) {
     const data = buffer.shift();
     if (data) {
@@ -168,8 +261,12 @@ function registerEventHandler() {
   protocol.registerStringProtocol("aptabase-ipc", (request, callback) => {
     try {
       const data = request.uploadData?.[0]?.bytes;
-      const { eventName, props } = JSON.parse(data?.toString() ?? "{}");
-      trackEvent(eventName, props);
+      const body = JSON.parse(data?.toString() ?? "{}");
+      if (request.url.toLowerCase().startsWith("aptabase-ipc://trackerror")) {
+        trackCapturedError(body);
+      } else {
+        trackEvent(body.eventName, body.props);
+      }
     } catch (err) {
       console.error("Aptabase: Failed to send event", err);
     }

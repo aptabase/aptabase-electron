@@ -1,3 +1,8 @@
+## 0.4.0
+
+- Add `trackError` to the main and renderer processes, to report errors to the `Errors` page of the dashboard
+- Fix an uncaught exception in the main process when the response to an event fails after its headers arrive (#5)
+
 ## 0.3.1
 
 - use new session id format

@@ -77,6 +77,22 @@ app.whenReady().then(() => {
 });
 ```
 
+## Report Errors (beta)
+
+Reports appear on the `Errors` page of the dashboard. `trackError` is available in both processes, from `@aptabase/electron/renderer` and `@aptabase/electron/main`:
+
+```js
+try {
+  await doSomething();
+} catch (error) {
+  trackError(error); // severity "error", kind "handled"
+  // trackError(error, { fatal: true }) → severity "fatal", kind "crash"
+}
+```
+
+- Accepts any thrown value and never rejects. In the main process it resolves once delivery was attempted, so it can be awaited before exiting.
+- Uncaught errors are not captured automatically; call `trackError` from `process.on("uncaughtException")` and the `error`/`unhandledrejection` events of the window.
+
 ## Configuration
 
 The `initialize` function accepts an optional options object:
